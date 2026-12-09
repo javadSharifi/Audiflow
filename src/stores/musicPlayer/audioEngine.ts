@@ -1,6 +1,6 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import * as api from "../../utils/tauri";
-import { isAndroid, isLinux } from "../../utils/platform";
+import { isAndroid, isLinux, isMacOS } from "../../utils/platform";
 import { revokeActiveBlobSrc, toPlayableLinuxAudioSrc } from "./linuxAssetAudio";
 import { initMediaSession, syncMediaSession } from "../../utils/mediaSession";
 import type { StoreApi } from "zustand";
@@ -23,6 +23,11 @@ let globalAudioContext: AudioContext | null = null;
 let globalGainNode: GainNode | null = null;
 let globalEqBands: BiquadFilterNode[] = [];
 let graphInitFailed = false;
+let audioListenersController: AbortController | null = null;
+let attachedMediaDevices: MediaDevices | null = null;
+let needsAudioGraphRebuild = false;
+let audioLifecycleGeneration = 0;
+let pendingRestoreSeekTime: number | null = null;
 
 export const EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
 
@@ -61,6 +66,79 @@ export function cancelArmedAutoAdvance(): void {
   armedAdvanceGeneration = -1;
 }
 
+async function ensureAudioContextRunning(): Promise<void> {
+  if (!globalAudioContext) return;
+  const st = globalAudioContext.state as string;
+  if (st === "closed") {
+    needsAudioGraphRebuild = true;
+    return;
+  }
+  if (st !== "running") {
+    try {
+      await globalAudioContext.resume();
+    } catch { /* best-effort: ignore */ }
+  }
+}
+
+/**
+ * Tear down the WebAudio graph and HTMLAudioElement cleanly so macOS WKWebView
+ * releases its CoreAudio AudioUnit and rebinds to the active output device
+ * (e.g. headphones) on the next playback start or resume.
+ */
+function teardownWebAudioGraph(): void {
+  audioLifecycleGeneration += 1;
+  pendingRestoreSeekTime = null;
+  needsAudioGraphRebuild = false;
+
+  if (audioListenersController) {
+    try {
+      audioListenersController.abort();
+    } catch { /* best-effort: ignore */ }
+    audioListenersController = null;
+  }
+
+  if (globalAudio) {
+    try {
+      globalAudio.pause();
+      globalAudio.src = "";
+    } catch { /* best-effort: ignore */ }
+    globalAudio = null;
+  }
+
+  if (globalAudioContext) {
+    const ctx = globalAudioContext;
+    globalAudioContext = null;
+    try {
+      if ((ctx.state as string) !== "closed") {
+        void ctx.close().catch(() => {});
+      }
+    } catch { /* best-effort: ignore */ }
+  }
+
+  globalGainNode = null;
+  globalEqBands = [];
+  graphInitFailed = false;
+}
+
+function ensureDeviceChangeListener(): void {
+  if (typeof navigator === "undefined") return;
+  const mediaDevices = navigator.mediaDevices;
+  if (
+    !mediaDevices ||
+    attachedMediaDevices === mediaDevices ||
+    typeof mediaDevices.addEventListener !== "function"
+  ) {
+    return;
+  }
+  attachedMediaDevices = mediaDevices;
+  mediaDevices.addEventListener("devicechange", () => {
+    needsAudioGraphRebuild = true;
+    if (isMacOS() && globalAudio && !globalAudio.paused && globalAudio.src) {
+      void rebuildAudioGraphAndPlay();
+    }
+  });
+}
+
 /**
  * Ensure the WebAudio gain graph exists BEFORE any src is assigned.
  * Must run before first play so enabling the booster mid-play never
@@ -75,9 +153,13 @@ function ensureAudioGraph(): GainNode | null {
   // the native poll/push bridge. Desktop-only by design.
   if (isAndroid()) return null;
   if (typeof window === "undefined" || graphInitFailed) return globalGainNode;
+  if (globalAudioContext && (globalAudioContext.state as string) === "closed") {
+    teardownWebAudioGraph();
+  }
   if (globalGainNode) return globalGainNode;
   const audio = getGlobalAudio();
   if (!audio) return null;
+  ensureDeviceChangeListener();
   try {
     // crossOrigin must be set before src — do it here as well as at creation.
     if (!audio.getAttribute("crossorigin")) {
@@ -92,6 +174,22 @@ function ensureAudioGraph(): GainNode | null {
     // Reuse a running context if one already exists.
     if (!globalAudioContext) {
       globalAudioContext = new AudioCtx();
+      if (typeof globalAudioContext.addEventListener === "function") {
+        const ctx = globalAudioContext;
+        ctx.addEventListener("statechange", () => {
+          if (globalAudioContext !== ctx) return;
+          const st = ctx.state as string;
+          if (st === "closed") {
+            needsAudioGraphRebuild = true;
+          } else if (
+            (st === "interrupted" || st === "suspended") &&
+            globalAudio &&
+            !globalAudio.paused
+          ) {
+            void ctx.resume().catch(() => {});
+          }
+        });
+      }
     }
     const source = globalAudioContext.createMediaElementSource(audio);
     globalGainNode = globalAudioContext.createGain();
@@ -130,18 +228,14 @@ function ensureAudioGraph(): GainNode | null {
     console.warn("Web Audio GainNode setup skipped:", e);
     if (!globalGainNode) graphInitFailed = true;
   }
-  if (globalAudioContext && globalAudioContext.state === "suspended") {
-    void globalAudioContext.resume().catch(() => {});
-  }
+  void ensureAudioContextRunning();
   return globalGainNode;
 }
 
 export function getGlobalGainNode(): GainNode | null {
   if (typeof window === "undefined" || isAndroid()) return null;
   const node = ensureAudioGraph();
-  if (globalAudioContext && globalAudioContext.state === "suspended") {
-    void globalAudioContext.resume().catch(() => {});
-  }
+  void ensureAudioContextRunning();
   return node;
 }
 
@@ -227,9 +321,7 @@ export function applyGainPercent(percent: number): void {
       audio.volume = Math.max(0, Math.min(1, clamped / 100));
     } catch { /* best-effort: ignore */ }
   }
-  if (globalAudioContext && globalAudioContext.state === "suspended") {
-    void globalAudioContext.resume().catch(() => {});
-  }
+  void ensureAudioContextRunning();
 }
 
 export function getGlobalAudio(): HTMLAudioElement | null {
@@ -237,6 +329,9 @@ export function getGlobalAudio(): HTMLAudioElement | null {
   if (!globalAudio) {
     globalAudio = new Audio();
     globalAudio.preload = "auto";
+    audioListenersController?.abort();
+    audioListenersController = new AbortController();
+    const { signal } = audioListenersController;
     try {
       // Must be set before any src assignment for WebAudio CORS to work.
       globalAudio.crossOrigin = "anonymous";
@@ -258,6 +353,13 @@ export function getGlobalAudio(): HTMLAudioElement | null {
     globalAudio.addEventListener("timeupdate", () => {
       if (!globalAudio) return;
       const cur = globalAudio.currentTime;
+      if (pendingRestoreSeekTime !== null) {
+        if (cur >= pendingRestoreSeekTime - 0.5) {
+          pendingRestoreSeekTime = null;
+        } else {
+          return;
+        }
+      }
       const dur =
         Number.isFinite(globalAudio.duration) && globalAudio.duration > 0
           ? globalAudio.duration
@@ -301,11 +403,11 @@ export function getGlobalAudio(): HTMLAudioElement | null {
       ) {
         requestGuardedAutoAdvance();
       }
-    });
+    }, { signal });
 
     globalAudio.addEventListener("ended", () => {
       requestGuardedAutoAdvance();
-    });
+    }, { signal });
 
     globalAudio.addEventListener("pause", () => {
       boundStore?.setState({ isPlaying: false });
@@ -318,7 +420,7 @@ export function getGlobalAudio(): HTMLAudioElement | null {
         duration: s.duration,
         playbackRate: s.playbackRate,
       });
-    });
+    }, { signal });
 
     globalAudio.addEventListener("play", () => {
       // A real start (re)arms the auto-advance guard for this track.
@@ -339,7 +441,7 @@ export function getGlobalAudio(): HTMLAudioElement | null {
         duration: s.duration,
         playbackRate: s.playbackRate,
       });
-    });
+    }, { signal });
 
     globalAudio.addEventListener("error", (e) => {
       console.warn("Audio playback error:", e);
@@ -360,7 +462,7 @@ export function getGlobalAudio(): HTMLAudioElement | null {
         duration: s.duration,
         playbackRate: s.playbackRate,
       });
-    });
+    }, { signal });
   }
   return globalAudio;
 }
@@ -681,18 +783,88 @@ export async function unifiedPlayTrack(
   await playViaWebAudio(track);
 }
 
+async function rebuildAudioGraphAndPlay(): Promise<void> {
+  const prev = globalAudio;
+  if (!prev || !prev.src) return;
+
+  const savedSrc = prev.src;
+  const savedTime =
+    Number.isFinite(prev.currentTime) && prev.currentTime > 0 ? prev.currentTime : 0;
+  const savedRate = Number.isFinite(prev.playbackRate) ? prev.playbackRate : 1;
+
+  teardownWebAudioGraph();
+  const gen = audioLifecycleGeneration;
+
+  const fresh = getGlobalAudio();
+  if (!fresh) return;
+  ensureAudioGraph();
+  await ensureAudioContextRunning();
+  if (gen !== audioLifecycleGeneration) return;
+
+  try {
+    const s = boundStore?.getState();
+    if (s) {
+      applyGainPercent(s.volumeGainPercent);
+      fresh.playbackRate = Number.isFinite(s.playbackRate) ? s.playbackRate : savedRate;
+    } else {
+      fresh.volume = 1;
+      fresh.playbackRate = savedRate;
+    }
+  } catch { /* best-effort: ignore */ }
+
+  if (savedTime > 0) {
+    pendingRestoreSeekTime = savedTime;
+    const applySavedSeek = () => {
+      if (gen !== audioLifecycleGeneration) return;
+      try {
+        fresh.currentTime = savedTime;
+      } catch { /* best-effort: ignore */ }
+      pendingRestoreSeekTime = null;
+    };
+    fresh.addEventListener("loadedmetadata", applySavedSeek, {
+      once: true,
+      signal: audioListenersController?.signal,
+    });
+  }
+
+  fresh.src = savedSrc;
+  fresh.load();
+  if (savedTime > 0 && fresh.readyState >= 1) {
+    try {
+      fresh.currentTime = savedTime;
+      pendingRestoreSeekTime = null;
+    } catch { /* best-effort: ignore */ }
+  }
+
+  try {
+    const p = fresh.play();
+    if (p && typeof p.catch === "function") {
+      p.catch((err) => {
+        if (gen === audioLifecycleGeneration) {
+          console.warn("WebAudio rebuild play error:", err);
+        }
+      });
+    }
+  } catch { /* best-effort: ignore */ }
+}
+
 async function playViaWebAudio(track: AudioTrackInfo): Promise<void> {
+  if (
+    isMacOS() ||
+    needsAudioGraphRebuild ||
+    (globalAudioContext && (globalAudioContext.state as string) === "closed")
+  ) {
+    teardownWebAudioGraph();
+  }
+  const gen = audioLifecycleGeneration;
   const audio = getGlobalAudio();
   if (!audio) return;
 
   // Build the gain graph BEFORE assigning src so the element never flips
   // from direct output to WebAudio mid-stream (which mutes on Windows).
   ensureAudioGraph();
-  if (globalAudioContext && globalAudioContext.state === "suspended") {
-    try {
-      await globalAudioContext.resume();
-    } catch { /* best-effort: ignore */ }
-  }
+  await ensureAudioContextRunning();
+  if (gen !== audioLifecycleGeneration) return;
 
   try {
     audio.pause();
@@ -713,6 +885,7 @@ async function playViaWebAudio(track: AudioTrackInfo): Promise<void> {
 
   try {
     const src = await resolveAudioSource(track);
+    if (gen !== audioLifecycleGeneration) return;
     const latest = boundStore?.getState().currentTrack;
     if (!latest || (latest.id !== track.id && latest.uri !== track.uri)) {
       return;
@@ -745,10 +918,16 @@ export async function unifiedPause(): Promise<void> {
     }
     return;
   }
+  audioLifecycleGeneration += 1;
   const audio = getGlobalAudio();
   if (audio) {
     try {
       audio.pause();
+    } catch { /* best-effort: ignore */ }
+  }
+  if (isMacOS() && globalAudioContext && globalAudioContext.state === "running") {
+    try {
+      await globalAudioContext.suspend();
     } catch { /* best-effort: ignore */ }
   }
 }
@@ -766,20 +945,28 @@ export async function unifiedResume(): Promise<void> {
     }
     return;
   }
-  if (globalAudioContext && globalAudioContext.state === "suspended") {
-    try {
-      await globalAudioContext.resume();
-    } catch { /* best-effort: ignore */ }
-  }
   const audio = getGlobalAudio();
-  if (audio && audio.src) {
-    try {
-      const p = audio.play();
-      if (p && typeof p.catch === "function") {
-        p.catch((err) => console.warn("WebAudio resume error:", err));
-      }
-    } catch { /* best-effort: ignore */ }
+  if (!audio || !audio.src) return;
+
+  const ctxState = (globalAudioContext?.state as string | undefined) ?? "";
+  const shouldRebuild =
+    needsAudioGraphRebuild ||
+    ctxState === "closed" ||
+    ctxState === "interrupted" ||
+    (isMacOS() && audio.paused);
+
+  if (shouldRebuild) {
+    await rebuildAudioGraphAndPlay();
+    return;
   }
+
+  await ensureAudioContextRunning();
+  try {
+    const p = audio.play();
+    if (p && typeof p.catch === "function") {
+      p.catch((err) => console.warn("WebAudio resume error:", err));
+    }
+  } catch { /* best-effort: ignore */ }
 }
 
 export async function unifiedSeekTo(timeSecs: number): Promise<void> {
@@ -804,6 +991,7 @@ export async function unifiedSeekTo(timeSecs: number): Promise<void> {
   }
   const audio = getGlobalAudio();
   if (audio && Number.isFinite(timeSecs)) {
+    pendingRestoreSeekTime = null;
     audio.currentTime = timeSecs;
   }
 }
@@ -883,7 +1071,8 @@ export function publishStoppedMediaState(): void {
   });
 }
 
-export async function unifiedStop(): Promise<void> {  stopAndroidStateSync();
+export async function unifiedStop(): Promise<void> {
+  stopAndroidStateSync();
   if (isAndroid()) {
     try {
       await api.androidPlayerStop();
@@ -892,13 +1081,7 @@ export async function unifiedStop(): Promise<void> {  stopAndroidStateSync();
     }
     return;
   }
-  const audio = getGlobalAudio();
-  if (audio) {
-    try {
-      audio.pause();
-      audio.src = "";
-    } catch { /* best-effort: ignore */ }
-  }
+  teardownWebAudioGraph();
   // Drop the Linux blob URL so a stopped track holds no file bytes in RAM.
   try {
     revokeActiveBlobSrc();

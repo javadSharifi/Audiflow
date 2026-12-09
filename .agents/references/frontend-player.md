@@ -69,17 +69,16 @@ Domain: Music library / player UI + player stores. Part of `PROJECT_GRAPH.md` do
 | `src/components/music-player/useTrackVirtualizer.ts` | TanStack virtualizer wrapper with jsdom fallback; exports `useTrackVirtualizer`. |
 | `src/components/music-player/__tests__/NowPlayingArtworkCarousel.test.tsx` | Carousel swipe and boundary bounce tests. |
 | `src/components/music-player/__tests__/useNowPlayingGestures.test.tsx` | Gesture hook displacement, snapback, dismissal, and velocity tests. |
-| `src/stores/musicPlayer/__tests__/audioEngine.test.ts` | Vitest for unified audio engine play/pause/seek (whole-second currentTime contract). |
+| `src/stores/musicPlayer/__tests__/audioEngine.test.ts` | Vitest for unified audio engine play/pause/seek, booster, and macOS/WebKit AudioContext recovery & rebuild. |
 | `src/stores/musicPlayer/__tests__/perfCaching.test.ts` | Vitest for artwork cache persistence/negative caching, O(n) albums, playingKey stability. |
 | `src/stores/musicPlayer/__tests__/autoAdvance.test.ts` | Vitest for autoAdvance guard/resolver/skip-set (pure). |
 | `src/stores/musicPlayer/__tests__/eqPresets.test.ts` | Vitest: every EQ preset spans `EQ_FREQS` with |gain| ≤ 12 dB, flat all-zero. |
 | `src/stores/musicPlayer/__tests__/autoAdvanceEngine.test.ts` | Vitest for guarded end wiring, queue boundaries, failure skip, manual/auto race. |
-| `src/stores/musicPlayer/audioEngine.ts` | Unified desktop HTMLAudio+WebAudio graph (`globalGain → 10-band EQ → destination`) / Android native bridge; exports `bindMusicStore`, `unified*`, `EQ_FREQS`, `EQ_PRESETS`, `setEq`, `applyEqToBands`, guarded auto-advance (`requestGuardedAutoAdvance`, `cancelArmedAutoAdvance`, `publishStoppedMediaState`). |
+| `src/stores/musicPlayer/audioEngine.ts` | Unified desktop HTMLAudio+WebAudio graph (`globalGain → 10-band EQ → destination`) / Android native bridge; handles macOS WKWebView `AudioContext` `"interrupted"`/route rebuilds (`teardownWebAudioGraph`, `rebuildAudioGraphAndPlay`, `devicechange`); exports `bindMusicStore`, `unified*`, `EQ_FREQS`, `EQ_PRESETS`, `setEq`, `applyEqToBands`, guarded auto-advance (`requestGuardedAutoAdvance`, `cancelArmedAutoAdvance`, `publishStoppedMediaState`). |
 | `src/stores/musicPlayer/autoAdvance.ts` | Auto-advance core: generation-token guard, `resolveNextTrack` (aligned id/uri/path identity), session skip-set; exports `createAdvanceGuard`, `findTrackIndex`, `snapshotUnplayableKeys`. |
 | `src/stores/musicPlayer/linuxAssetAudio.ts` | Linux-only audio source: fetch `asset://` bytes → `blob:` URL (WebKitGTK custom-scheme media block, WebKit bug 146351); single live URL revoked on next resolve/stop; fallback to asset URL on fetch failure; plus scoped `resolveScopedBlobAudioSrc` handles for preview/audition elements (trim, booster A/B, ringtone) that never touch the player slot. |
 | `src/stores/musicPlayer/__tests__/linuxAssetAudio.test.ts` | Vitest for blob-URL resolution, prev-URL revocation, and asset-URL fallback. |
 | `src/stores/musicPlayer/__tests__/shareTrack.test.ts` | Vitest for track share/export helpers. |
-| `src/stores/musicPlayer/audioEngine.ts` | Unified desktop HTMLAudio+WebAudio-gain / Android native bridge; exports `bindMusicStore`, `unified*`. |
 | `src/stores/musicPlayer/persistence.ts` | localStorage liked/folders/sort/albums/tracks-cache; exports `load*/persist*`. |
 | `src/stores/musicPlayer/trackUtils.ts` | Track key/liked/filter-sort helpers; exports `getTrackKey`, `filterAndSortTracks`. |
 | `src/stores/musicPlayer/types.ts` | Type definitions for playback, queue, library, favorites, albums, selection slices and combined `MusicPlayerState`. |

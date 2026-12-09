@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   unifiedPlayTrack,
   unifiedPause,
@@ -9,6 +9,7 @@ import {
   unifiedSetShuffleMode,
   unifiedSetSpeed,
   unifiedStop,
+  getGlobalAudio,
   resolveAudioSource,
   applyGainPercent,
   boosterDbForPercent,
@@ -405,6 +406,245 @@ describe("Unified Audio Engine (Cross-Platform & Media3)", () => {
           vi.unstubAllGlobals();
         }
       });
+    });
+  });
+
+  describe("macOS / WebKit AudioContext recovery & graph rebuild", () => {
+    interface MockCtxRecord {
+      state: string;
+      gainNode: {
+        gain: { value: number; setTargetAtTime: ReturnType<typeof vi.fn> };
+        connect: ReturnType<typeof vi.fn>;
+      };
+      resume: ReturnType<typeof vi.fn>;
+      suspend: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      createMediaElementSource: ReturnType<typeof vi.fn>;
+      listeners: Record<string, Array<() => void>>;
+      emit: (type: string) => void;
+    }
+
+    let createdContexts: MockCtxRecord[];
+    let playSpy: ReturnType<typeof vi.spyOn>;
+    let pauseSpy: ReturnType<typeof vi.spyOn>;
+    let loadSpy: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(async () => {
+      vi.spyOn(platform, "isAndroid").mockReturnValue(false);
+      vi.spyOn(platform, "isLinux").mockReturnValue(false);
+      vi.spyOn(platform, "isMacOS").mockReturnValue(true);
+      bindMusicStore(useMusicPlayerStore);
+      useMusicPlayerStore.setState({
+        currentTrack: {
+          ...mockTrack,
+          uri: "",
+          path: "/Users/paliz/Music/song.mp3",
+        },
+        volumeGainPercent: 200,
+        playbackRate: 1.25,
+        isPlaying: true,
+      });
+
+      createdContexts = [];
+      class FakeAudioContext {
+        state = "running";
+        currentTime = 0;
+        destination = {};
+        listeners: Record<string, Array<() => void>> = {};
+        gainNode = {
+          gain: { value: 1, setTargetAtTime: vi.fn() },
+          connect: vi.fn(),
+        };
+        resume = vi.fn(async () => {
+          this.state = "running";
+        });
+        suspend = vi.fn(async () => {
+          this.state = "suspended";
+        });
+        close = vi.fn(async () => {
+          this.state = "closed";
+        });
+        createGain = vi.fn(() => this.gainNode);
+        createBiquadFilter = vi.fn(() => ({
+          type: "peaking",
+          frequency: { value: 0 },
+          Q: { value: 1 },
+          gain: { value: 0 },
+          connect: vi.fn(),
+        }));
+        createMediaElementSource = vi.fn(() => ({ connect: vi.fn() }));
+        addEventListener = vi.fn((type: string, cb: () => void) => {
+          this.listeners[type] = this.listeners[type] ?? [];
+          this.listeners[type].push(cb);
+        });
+        emit = (type: string) => {
+          for (const cb of this.listeners[type] ?? []) cb();
+        };
+        constructor() {
+          createdContexts.push(this as unknown as MockCtxRecord);
+        }
+      }
+
+      vi.stubGlobal("AudioContext", FakeAudioContext);
+      playSpy = vi
+        .spyOn(HTMLMediaElement.prototype, "play")
+        .mockImplementation(async () => {});
+      pauseSpy = vi
+        .spyOn(HTMLMediaElement.prototype, "pause")
+        .mockImplementation(() => {});
+      loadSpy = vi
+        .spyOn(HTMLMediaElement.prototype, "load")
+        .mockImplementation(() => {});
+
+      await unifiedStop();
+    });
+
+    afterEach(async () => {
+      await unifiedStop();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    it("suspends AudioContext on pause and rebuilds fresh Audio + AudioContext on macOS resume", async () => {
+      const macTrack: AudioTrackInfo = {
+        ...mockTrack,
+        uri: "data:audio/mpeg;base64,SUQz",
+        path: "/Users/paliz/Music/song.mp3",
+      };
+
+      await unifiedPlayTrack(macTrack);
+      expect(createdContexts).toHaveLength(1);
+      const firstAudio = getGlobalAudio();
+      const firstCtx = createdContexts[0];
+      expect(firstAudio).not.toBeNull();
+      expect(firstCtx.createMediaElementSource).toHaveBeenCalledTimes(1);
+
+      // Simulate playback progressed to 42.5s before user pauses.
+      if (!firstAudio) throw new Error("expected globalAudio");
+      Object.defineProperty(firstAudio, "currentTime", {
+        value: 42.5,
+        writable: true,
+        configurable: true,
+      });
+      Object.defineProperty(firstAudio, "paused", {
+        value: true,
+        configurable: true,
+      });
+
+      await unifiedPause();
+      expect(pauseSpy).toHaveBeenCalled();
+      expect(firstCtx.suspend).toHaveBeenCalledTimes(1);
+
+      playSpy.mockClear();
+      await unifiedResume();
+
+      // Old AudioContext closed & replaced with a fresh CoreAudio-bound graph.
+      expect(firstCtx.close).toHaveBeenCalledTimes(1);
+      expect(createdContexts).toHaveLength(2);
+      const secondAudio = getGlobalAudio();
+      const secondCtx = createdContexts[1];
+      expect(secondAudio).not.toBe(firstAudio);
+      expect(secondAudio?.src).toBe("data:audio/mpeg;base64,SUQz");
+      expect(secondAudio?.playbackRate).toBe(1.25);
+      expect(secondCtx.gainNode.gain.setTargetAtTime).toHaveBeenCalledWith(2, 0, 0.02);
+      expect(loadSpy).toHaveBeenCalled();
+      expect(playSpy).toHaveBeenCalledTimes(1);
+
+      // Saved seek position restores once metadata loads on the fresh element.
+      secondAudio?.dispatchEvent(new Event("loadedmetadata"));
+      expect(secondAudio?.currentTime).toBe(42.5);
+
+      await unifiedStop();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    it("closes AudioContext on unifiedStop and creates a fresh context on next play", async () => {
+      const macTrack: AudioTrackInfo = {
+        ...mockTrack,
+        uri: "data:audio/mpeg;base64,SUQz",
+        path: "/Users/paliz/Music/song.mp3",
+      };
+
+      await unifiedPlayTrack(macTrack);
+      expect(createdContexts).toHaveLength(1);
+      const firstCtx = createdContexts[0];
+
+      await unifiedStop();
+      expect(firstCtx.close).toHaveBeenCalledTimes(1);
+
+      await unifiedPlayTrack(macTrack);
+      expect(createdContexts).toHaveLength(2);
+
+      await unifiedStop();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    it("recovers an interrupted AudioContext on resume even on non-macOS", async () => {
+      vi.spyOn(platform, "isMacOS").mockReturnValue(false);
+      const track: AudioTrackInfo = {
+        ...mockTrack,
+        uri: "data:audio/mpeg;base64,SUQz",
+        path: "/Users/paliz/Music/song.mp3",
+      };
+
+      await unifiedPlayTrack(track);
+      expect(createdContexts).toHaveLength(1);
+      const firstCtx = createdContexts[0];
+      const audio = getGlobalAudio();
+      if (!audio) throw new Error("expected globalAudio");
+      Object.defineProperty(audio, "paused", { value: false, configurable: true });
+
+      // WebKit sets state = "interrupted" on route/session interruptions while playing.
+      firstCtx.state = "interrupted";
+      firstCtx.emit("statechange");
+      expect(firstCtx.resume).toHaveBeenCalled();
+
+      // If still interrupted when user taps resume, rebuild cleanly.
+      firstCtx.state = "interrupted";
+      await unifiedResume();
+      expect(firstCtx.close).toHaveBeenCalledTimes(1);
+      expect(createdContexts).toHaveLength(2);
+
+      await unifiedStop();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    it("rebuilds live audio graph on mediaDevices devicechange on macOS", async () => {
+      const listeners: Record<string, Array<() => void>> = {};
+      Object.defineProperty(navigator, "mediaDevices", {
+        value: {
+          addEventListener: vi.fn((type: string, cb: () => void) => {
+            listeners[type] = listeners[type] ?? [];
+            listeners[type].push(cb);
+          }),
+        },
+        configurable: true,
+      });
+
+      const macTrack: AudioTrackInfo = {
+        ...mockTrack,
+        uri: "data:audio/mpeg;base64,SUQz",
+        path: "/Users/paliz/Music/song.mp3",
+      };
+
+      await unifiedPlayTrack(macTrack);
+      expect(createdContexts).toHaveLength(1);
+      const audio = getGlobalAudio();
+      if (!audio) throw new Error("expected globalAudio");
+      Object.defineProperty(audio, "paused", { value: false, configurable: true });
+
+      for (const cb of listeners["devicechange"] ?? []) cb();
+      await vi.waitFor(() => {
+        expect(createdContexts).toHaveLength(2);
+      });
+      expect(createdContexts[0].close).toHaveBeenCalledTimes(1);
+
+      await unifiedStop();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
     });
   });
 });
